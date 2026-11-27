@@ -1,0 +1,1363 @@
+from __future__ import annotations
+
+import sys
+from datetime import datetime
+
+import psutil
+
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from agent.brain import JarvisAgent
+from config import AUDIO_DIR, VOICE_SECONDS
+from memory.db import init_db, save_command
+from ui.orb import OrbWidget
+from voice.background import BackgroundVoice
+from voice.recorder import record_wav
+from voice.stt import transcribe
+from voice.tts import speak
+
+
+# ============================================================
+# APPLICATION STYLE
+# ============================================================
+
+APP_STYLE = """
+QMainWindow, QWidget {
+    background: #03070b;
+    color: #d8f7ff;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI";
+}
+
+QLabel {
+    background: transparent;
+}
+
+QLineEdit, QTextEdit {
+    background: #071018;
+    border: 1px solid #194357;
+    border-radius: 2px;
+    padding: 10px;
+    color: #e7fbff;
+    selection-background-color: #0b6f99;
+}
+
+QTextEdit {
+    font-size: 12px;
+}
+
+QPushButton {
+    background: #061018;
+    border: 1px solid #1d536a;
+    border-radius: 1px;
+    padding: 9px 13px;
+    color: #cbf3ff;
+}
+
+QPushButton:hover {
+    background: #0a1b25;
+    border-color: #45d7ff;
+    color: #f2fdff;
+}
+
+QPushButton:pressed {
+    background: #0e2b39;
+}
+
+QPushButton#primary {
+    background: #063d56;
+    border: 1px solid #43d7ff;
+}
+
+QPushButton#mic {
+    min-width: 52px;
+    max-width: 52px;
+    font-size: 15px;
+}
+
+QLabel#subtle {
+    color: #6f9bab;
+}
+
+QLabel#cyan {
+    color: #61ddff;
+}
+
+QLabel#green {
+    color: #56e7ad;
+}
+
+QLabel#section {
+    color: #72d9f5;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 1px;
+}
+
+QFrame#panel {
+    background: rgba(5, 15, 21, 235);
+    border: 1px solid #153a4a;
+}
+
+QFrame#command {
+    background: #041019;
+    border: 1px solid #1e6079;
+}
+"""
+
+
+# ============================================================
+# AGENT WORKER
+# ============================================================
+
+class AgentWorker(QThread):
+
+    finished = Signal(str, str)
+
+    def __init__(
+        self,
+        agent,
+        command,
+        confirm_callback,
+        event_callback,
+    ):
+        super().__init__()
+
+        self.agent = agent
+        self.command = command
+        self.confirm_callback = confirm_callback
+        self.event_callback = event_callback
+
+    def run(self):
+
+        try:
+
+            result = self.agent.run(
+                self.command,
+                self.confirm_callback,
+                self.event_callback,
+            )
+
+        except Exception as exc:
+
+            result = f"Error: {exc}"
+
+        self.finished.emit(
+            self.command,
+            result,
+        )
+
+
+# ============================================================
+# MAIN WINDOW
+# ============================================================
+
+class MainWindow(QMainWindow):
+
+    # --------------------------------------------------------
+    # Signals
+    # --------------------------------------------------------
+
+    voice_wake_signal = Signal()
+    voice_command_signal = Signal(str)
+    voice_transcript_signal = Signal(str)
+
+    # ========================================================
+    # INIT
+    # ========================================================
+
+    def __init__(self):
+
+        super().__init__()
+
+        self.agent = JarvisAgent()
+
+        self.worker = None
+
+        self.status_state = "IDLE"
+
+        # ----------------------------------------------------
+        # BACKGROUND VOICE
+        # ----------------------------------------------------
+
+        self.background_voice = BackgroundVoice(
+            on_wake=self.voice_wake_signal.emit,
+            on_command=self.voice_command_signal.emit,
+            on_transcript=self.voice_transcript_signal.emit,
+        )
+
+        # ----------------------------------------------------
+        # WINDOW
+        # ----------------------------------------------------
+
+        self.setWindowTitle(
+            "Local AI Core"
+        )
+
+        self.resize(
+            1380,
+            860,
+        )
+
+        self.setStyleSheet(
+            APP_STYLE
+        )
+
+        # ----------------------------------------------------
+        # CENTRAL WIDGET
+        # ----------------------------------------------------
+
+        root = QWidget()
+
+        self.setCentralWidget(
+            root
+        )
+
+        main = QVBoxLayout(
+            root
+        )
+
+        main.setContentsMargins(
+            14,
+            12,
+            14,
+            12,
+        )
+
+        main.setSpacing(
+            8
+        )
+
+        # ----------------------------------------------------
+        # BUILD UI
+        # ----------------------------------------------------
+
+        main.addLayout(
+            self._build_top_bar()
+        )
+
+        main.addLayout(
+            self._build_main_area(),
+            1,
+        )
+
+        main.addWidget(
+            self._build_command_bar()
+        )
+
+        main.addLayout(
+            self._build_bottom_bar()
+        )
+
+        # ----------------------------------------------------
+        # CONNECT VOICE SIGNALS
+        # ----------------------------------------------------
+
+        self.voice_wake_signal.connect(
+            self._on_voice_wake
+        )
+
+        self.voice_command_signal.connect(
+            self._on_voice_command
+        )
+
+        self.voice_transcript_signal.connect(
+            self._on_voice_transcript
+        )
+
+        # ----------------------------------------------------
+        # SYSTEM STATS
+        # ----------------------------------------------------
+
+        self.stats_timer = QTimer(
+            self
+        )
+
+        self.stats_timer.timeout.connect(
+            self.update_stats
+        )
+
+        self.stats_timer.start(
+            1000
+        )
+
+        self.update_stats()
+
+        # ----------------------------------------------------
+        # INITIAL STATE
+        # ----------------------------------------------------
+
+        self.set_state(
+            "IDLE"
+        )
+
+        # ----------------------------------------------------
+        # START BACKGROUND VOICE
+        # ----------------------------------------------------
+
+        self.background_voice.start()
+
+    # ============================================================
+    # TOP BAR
+    # ============================================================
+
+    def _build_top_bar(self):
+
+        row = QHBoxLayout()
+
+        row.setSpacing(
+            16
+        )
+
+        # No JARVIS title here.
+        local = QLabel(
+            "LOCAL AI CORE"
+        )
+
+        local.setObjectName(
+            "cyan"
+        )
+
+        row.addWidget(
+            local
+        )
+
+        row.addStretch()
+
+        self.time_label = QLabel()
+
+        self.time_label.setObjectName(
+            "cyan"
+        )
+
+        self.date_label = QLabel()
+
+        self.date_label.setObjectName(
+            "subtle"
+        )
+
+        row.addWidget(
+            self.time_label
+        )
+
+        row.addWidget(
+            self.date_label
+        )
+
+        online = QLabel(
+            "● ONLINE"
+        )
+
+        online.setObjectName(
+            "green"
+        )
+
+        row.addWidget(
+            online
+        )
+
+        return row
+
+    # ============================================================
+    # MAIN AREA
+    # ============================================================
+
+    def _build_main_area(self):
+
+        row = QHBoxLayout()
+
+        row.setSpacing(
+            10
+        )
+
+        # ----------------------------------------------------
+        # LEFT
+        # ----------------------------------------------------
+
+        row.addWidget(
+            self._build_left_panel(),
+            1,
+        )
+
+        # ----------------------------------------------------
+        # CENTER
+        # ----------------------------------------------------
+
+        center = QVBoxLayout()
+
+        center.setSpacing(
+            4
+        )
+
+        core_title = QLabel(
+            "NEURAL CORE"
+        )
+
+        core_title.setObjectName(
+            "section"
+        )
+
+        core_title.setAlignment(
+            Qt.AlignCenter
+        )
+
+        center.addWidget(
+            core_title
+        )
+
+        self.orb = OrbWidget()
+
+        center.addWidget(
+            self.orb,
+            1,
+            Qt.AlignCenter,
+        )
+
+        self.live_label = QLabel(
+            "IDLE"
+        )
+
+        self.live_label.setObjectName(
+            "subtle"
+        )
+
+        self.live_label.setAlignment(
+            Qt.AlignCenter
+        )
+
+        center.addWidget(
+            self.live_label
+        )
+
+        # ----------------------------------------------------
+        # QUICK ACTIONS
+        # ----------------------------------------------------
+
+        center_actions = QHBoxLayout()
+
+        for label, cmd in [
+            (
+                "APPS",
+                "Open WhatsApp",
+            ),
+            (
+                "FILES",
+                "Find online-receipt.pdf",
+            ),
+            (
+                "SYSTEM",
+                "Show my system information",
+            ),
+        ]:
+
+            button = QPushButton(
+                label
+            )
+
+            button.clicked.connect(
+                lambda _=False, c=cmd:
+                self._quick(c)
+            )
+
+            center_actions.addWidget(
+                button
+            )
+
+        center.addLayout(
+            center_actions
+        )
+
+        row.addLayout(
+            center,
+            3,
+        )
+
+        # ----------------------------------------------------
+        # RIGHT
+        # ----------------------------------------------------
+
+        row.addWidget(
+            self._build_right_panel(),
+            1,
+        )
+
+        return row
+
+    # ============================================================
+    # PANEL
+    # ============================================================
+
+    def _panel(self):
+
+        frame = QFrame()
+
+        frame.setObjectName(
+            "panel"
+        )
+
+        layout = QVBoxLayout(
+            frame
+        )
+
+        layout.setContentsMargins(
+            12,
+            12,
+            12,
+            12,
+        )
+
+        layout.setSpacing(
+            8
+        )
+
+        return frame, layout
+
+    # ============================================================
+    # LEFT PANEL
+    # ============================================================
+
+    def _build_left_panel(self):
+
+        frame, layout = self._panel()
+
+        section = QLabel(
+            "COMMAND STREAM"
+        )
+
+        section.setObjectName(
+            "section"
+        )
+
+        layout.addWidget(
+            section
+        )
+
+        intro = QLabel(
+            "LOCAL MODE"
+        )
+
+        intro.setObjectName(
+            "cyan"
+        )
+
+        intro.setFont(
+            QFont(
+                "Arial",
+                12,
+                QFont.Bold,
+            )
+        )
+
+        layout.addWidget(
+            intro
+        )
+
+        status = QLabel(
+            "Wake word: ACTIVE\n"
+            "Microphone: READY\n"
+            "Cloud upload: OFF"
+        )
+
+        status.setObjectName(
+            "subtle"
+        )
+
+        layout.addWidget(
+            status
+        )
+
+        layout.addSpacing(
+            6
+        )
+
+        hist_title = QLabel(
+            "RECENT"
+        )
+
+        hist_title.setObjectName(
+            "section"
+        )
+
+        layout.addWidget(
+            hist_title
+        )
+
+        self.history = QTextEdit()
+
+        self.history.setReadOnly(
+            True
+        )
+
+        self.history.setPlaceholderText(
+            "Commands will appear here..."
+        )
+
+        layout.addWidget(
+            self.history,
+            1,
+        )
+
+        for text, command in [
+            (
+                "OPEN VS CODE",
+                "Open VS Code",
+            ),
+            (
+                "OPEN WHATSAPP",
+                "Open WhatsApp",
+            ),
+            (
+                "FIND FILE",
+                "Find online-receipt.pdf",
+            ),
+        ]:
+
+            button = QPushButton(
+                text
+            )
+
+            button.clicked.connect(
+                lambda _=False, c=command:
+                self._quick(c)
+            )
+
+            layout.addWidget(
+                button
+            )
+
+        return frame
+
+    # ============================================================
+    # RIGHT PANEL
+    # ============================================================
+
+    def _build_right_panel(self):
+
+        frame, layout = self._panel()
+
+        title = QLabel(
+            "SYSTEM"
+        )
+
+        title.setObjectName(
+            "section"
+        )
+
+        layout.addWidget(
+            title
+        )
+
+        self.cpu = QLabel()
+        self.ram = QLabel()
+        self.disk = QLabel()
+        self.battery = QLabel()
+
+        for label in [
+            self.cpu,
+            self.ram,
+            self.disk,
+            self.battery,
+        ]:
+
+            label.setObjectName(
+                "subtle"
+            )
+
+            label.setFont(
+                QFont(
+                    "Monospace",
+                    10,
+                )
+            )
+
+            layout.addWidget(
+                label
+            )
+
+        layout.addSpacing(
+            12
+        )
+
+        tools_title = QLabel(
+            "MODULES"
+        )
+
+        tools_title.setObjectName(
+            "section"
+        )
+
+        layout.addWidget(
+            tools_title
+        )
+
+        modules = QLabel(
+            "● QWEN3 LOCAL\n"
+            "● FILE SEARCH\n"
+            "● APP CONTROL\n"
+            "● WHISPER STT\n"
+            "● VOICE AUTH\n"
+            "● MACOS TTS"
+        )
+
+        modules.setObjectName(
+            "subtle"
+        )
+
+        layout.addWidget(
+            modules
+        )
+
+        layout.addSpacing(
+            12
+        )
+
+        task_title = QLabel(
+            "CURRENT TASK"
+        )
+
+        task_title.setObjectName(
+            "section"
+        )
+
+        layout.addWidget(
+            task_title
+        )
+
+        self.task = QLabel(
+            "IDLE"
+        )
+
+        self.task.setObjectName(
+            "cyan"
+        )
+
+        self.task.setWordWrap(
+            True
+        )
+
+        layout.addWidget(
+            self.task
+        )
+
+        layout.addStretch()
+
+        privacy = QLabel(
+            "LOCAL PROCESSING\n"
+            "Protected workspace tools only"
+        )
+
+        privacy.setObjectName(
+            "green"
+        )
+
+        layout.addWidget(
+            privacy
+        )
+
+        return frame
+
+    # ============================================================
+    # COMMAND BAR
+    # ============================================================
+
+    def _build_command_bar(self):
+
+        frame = QFrame()
+
+        frame.setObjectName(
+            "command"
+        )
+
+        layout = QHBoxLayout(
+            frame
+        )
+
+        layout.setContentsMargins(
+            8,
+            8,
+            8,
+            8,
+        )
+
+        mic = QPushButton(
+            "●"
+        )
+
+        mic.setObjectName(
+            "mic"
+        )
+
+        mic.setToolTip(
+            "Record a voice command"
+        )
+
+        mic.clicked.connect(
+            self.voice_command
+        )
+
+        self.command = QLineEdit()
+
+        self.command.setPlaceholderText(
+            "Speak to the assistant or type a command..."
+        )
+
+        self.command.returnPressed.connect(
+            self.run_command
+        )
+
+        run = QPushButton(
+            "EXECUTE"
+        )
+
+        run.setObjectName(
+            "primary"
+        )
+
+        run.clicked.connect(
+            self.run_command
+        )
+
+        layout.addWidget(
+            mic
+        )
+
+        layout.addWidget(
+            self.command,
+            1,
+        )
+
+        layout.addWidget(
+            run
+        )
+
+        return frame
+
+    # ============================================================
+    # BOTTOM BAR
+    # ============================================================
+
+    def _build_bottom_bar(self):
+
+        row = QHBoxLayout()
+
+        row.setSpacing(
+            18
+        )
+
+        left = QLabel(
+            "LOCAL FIRST  |  APPLE M4"
+        )
+
+        left.setObjectName(
+            "subtle"
+        )
+
+        row.addWidget(
+            left
+        )
+
+        row.addStretch()
+
+        for name, value in [
+            ("CPU", "-"),
+            ("RAM", "-"),
+            ("DISK", "-"),
+        ]:
+
+            label = QLabel(
+                f"{name} {value}"
+            )
+
+            label.setObjectName(
+                "subtle"
+            )
+
+            setattr(
+                self,
+                f"bottom_{name.lower()}",
+                label,
+            )
+
+            row.addWidget(
+                label
+            )
+
+        return row
+
+    # ============================================================
+    # QUICK COMMAND
+    # ============================================================
+
+    def _quick(
+        self,
+        command,
+    ):
+
+        self.command.setText(
+            command
+        )
+
+        self.run_command()
+
+    # ============================================================
+    # STATE
+    # ============================================================
+
+    def set_state(
+        self,
+        state,
+    ):
+
+        self.status_state = (
+            state.upper()
+        )
+
+        self.live_label.setText(
+            self.status_state
+        )
+
+        self.task.setText(
+            self.status_state
+        )
+
+        self.orb.set_state(
+            self.status_state
+        )
+
+    # ============================================================
+    # LOGGING
+    # ============================================================
+
+    def log(
+        self,
+        text,
+    ):
+
+        self.history.append(
+            f"[{datetime.now().strftime('%H:%M:%S')}] {text}"
+        )
+
+    # ============================================================
+    # CONFIRMATION
+    # ============================================================
+
+    def confirm_action(
+        self,
+        name,
+        args,
+    ):
+
+        message = (
+            f"JARVIS requests:\n\n"
+            f"{name}\n"
+            f"{args}\n\n"
+            f"Allow this action?"
+        )
+
+        answer = QMessageBox.question(
+            self,
+            "Confirm Action",
+            message,
+            QMessageBox.Yes
+            | QMessageBox.No,
+            QMessageBox.No,
+        )
+
+        return (
+            answer
+            == QMessageBox.Yes
+        )
+
+    # ============================================================
+    # TOOL EVENT
+    # ============================================================
+
+    def tool_event(
+        self,
+        message,
+    ):
+
+        self.task.setText(
+            message
+        )
+
+        self.live_label.setText(
+            message
+        )
+
+    # ============================================================
+    # BACKGROUND VOICE CALLBACKS
+    # ============================================================
+
+    def _on_voice_wake(self):
+
+        self.set_state(
+            "LISTENING"
+        )
+
+        self.log(
+            "JARVIS: Wake phrase authenticated"
+        )
+
+        speak(
+            "Yes, sir."
+        )
+
+    # ------------------------------------------------------------
+
+    def _on_voice_transcript(
+        self,
+        text,
+    ):
+
+        print(
+            f"[GUI VOICE] {text}"
+        )
+
+    # ------------------------------------------------------------
+
+    def _on_voice_command(
+        self,
+        command,
+    ):
+
+        command = command.strip()
+
+        if not command:
+            return
+
+        if (
+            self.worker
+            and self.worker.isRunning()
+        ):
+            return
+
+        self.set_state(
+            "THINKING"
+        )
+
+        self.log(
+            f"YOU: {command}"
+        )
+
+        self.command.setText(
+            command
+        )
+
+        self.run_command()
+
+    # ============================================================
+    # COMMAND EXECUTION
+    # ============================================================
+
+    def run_command(self):
+
+        command = (
+            self.command.text()
+            .strip()
+        )
+
+        if not command:
+            return
+
+        if (
+            self.worker
+            and self.worker.isRunning()
+        ):
+            return
+
+        self.command.clear()
+
+        self.log(
+            f"YOU: {command}"
+        )
+
+        self.set_state(
+            "THINKING"
+        )
+
+        self.worker = AgentWorker(
+            self.agent,
+            command,
+            self.confirm_action,
+            self.tool_event,
+        )
+
+        self.worker.finished.connect(
+            self.finished_command
+        )
+
+        self.worker.start()
+
+    # ============================================================
+    # COMMAND FINISHED
+    # ============================================================
+
+    def finished_command(
+        self,
+        command,
+        result,
+    ):
+
+        self.log(
+            f"JARVIS: {result}"
+        )
+
+        save_command(
+            command,
+            result,
+        )
+
+        # --------------------------------------------------------
+        # SPEAKING
+        # --------------------------------------------------------
+
+        self.set_state(
+            "SPEAKING"
+        )
+
+        speak(
+            result
+        )
+
+        # --------------------------------------------------------
+        # DONE
+        # --------------------------------------------------------
+
+        self.set_state(
+            "DONE"
+        )
+
+        # Give the reactor a short DONE animation.
+        QTimer.singleShot(
+            700,
+            lambda: self.set_state("IDLE"),
+        )
+
+    # ============================================================
+    # MANUAL VOICE BUTTON
+    # ============================================================
+
+    def voice_command(self):
+
+        if (
+            self.worker
+            and self.worker.isRunning()
+        ):
+            return
+
+        self.set_state(
+            "LISTENING"
+        )
+
+        wav = (
+            AUDIO_DIR
+            / "gui_command.wav"
+        )
+
+        try:
+
+            record_wav(
+                wav,
+                VOICE_SECONDS,
+            )
+
+            self.set_state(
+                "TRANSCRIBING"
+            )
+
+            transcript = transcribe(
+                wav
+            )
+
+            if not transcript:
+
+                self.set_state(
+                    "IDLE"
+                )
+
+                return
+
+            self.log(
+                f"YOU (VOICE): {transcript}"
+            )
+
+            self.command.setText(
+                transcript
+            )
+
+            self.run_command()
+
+        except Exception as exc:
+
+            self.set_state(
+                "ERROR"
+            )
+
+            self.log(
+                f"Voice error: {exc}"
+            )
+
+            QMessageBox.critical(
+                self,
+                "Voice Error",
+                str(exc),
+            )
+
+            self.set_state(
+                "IDLE"
+            )
+
+    # ============================================================
+    # SYSTEM STATS
+    # ============================================================
+
+    def update_stats(self):
+
+        cpu = psutil.cpu_percent(
+            interval=None
+        )
+
+        ram = (
+            psutil.virtual_memory()
+            .percent
+        )
+
+        disk = (
+            psutil.disk_usage("/")
+            .percent
+        )
+
+        battery = (
+            psutil.sensors_battery()
+        )
+
+        battery_text = (
+            f"BATTERY {battery.percent:.0f}%"
+            if battery
+            else "BATTERY N/A"
+        )
+
+        self.cpu.setText(
+            f"CPU      {cpu:5.1f}%"
+        )
+
+        self.ram.setText(
+            f"RAM      {ram:5.1f}%"
+        )
+
+        self.disk.setText(
+            f"DISK     {disk:5.1f}%"
+        )
+
+        self.battery.setText(
+            battery_text
+        )
+
+        self.bottom_cpu.setText(
+            f"CPU {cpu:4.0f}%"
+        )
+
+        self.bottom_ram.setText(
+            f"RAM {ram:4.0f}%"
+        )
+
+        self.bottom_disk.setText(
+            f"DISK {disk:4.0f}%"
+        )
+
+        now = datetime.now()
+
+        self.time_label.setText(
+            now.strftime("%H:%M:%S")
+        )
+
+        self.date_label.setText(
+            now.strftime("%a  %d %b %Y")
+        )
+
+    # ============================================================
+    # CLEAN SHUTDOWN
+    # ============================================================
+
+    def closeEvent(
+        self,
+        event,
+    ):
+
+        print(
+            "[JARVIS] Shutting down background voice..."
+        )
+
+        if hasattr(
+            self,
+            "background_voice",
+        ):
+
+            self.background_voice.stop()
+
+        if (
+            self.worker
+            and self.worker.isRunning()
+        ):
+
+            self.worker.quit()
+
+            self.worker.wait(
+                2000
+            )
+
+        event.accept()
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+
+    init_db()
+
+    app = QApplication(
+        sys.argv
+    )
+
+    app.setQuitOnLastWindowClosed(
+        False
+    )
+
+    from ui.tray import JarvisTray
+
+    window = MainWindow()
+
+    tray = JarvisTray(
+        app,
+        window,
+    )
+
+    window.show()
+
+    sys.exit(
+        app.exec()
+    )
+
+
+# ============================================================
+# ENTRY POINT
+# ============================================================
+
+if __name__ == "__main__":
+    main()
